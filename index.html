@@ -1,0 +1,512 @@
+﻿<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Soldado vs Senor Calavera</title>
+  <style>
+    :root {
+      --bg1: #0f172a;
+      --bg2: #1e293b;
+      --ink: #e2e8f0;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background:
+        radial-gradient(circle at 20% 20%, rgba(34,197,94,0.15), transparent 30%),
+        radial-gradient(circle at 80% 20%, rgba(168,85,247,0.18), transparent 28%),
+        linear-gradient(160deg, var(--bg1), var(--bg2));
+      color: var(--ink);
+      font-family: "Trebuchet MS", "Segoe UI", sans-serif;
+      padding: 14px;
+    }
+    .wrap { width: min(100%, 980px); }
+    .hud {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      margin-bottom: 10px;
+      font-weight: 700;
+    }
+    .pill {
+      background: rgba(255,255,255,0.08);
+      border: 1px solid rgba(255,255,255,0.2);
+      border-radius: 999px;
+      padding: 8px 12px;
+    }
+    canvas {
+      width: 100%;
+      aspect-ratio: 16/9;
+      border-radius: 12px;
+      border: 2px solid rgba(255,255,255,0.18);
+      background: linear-gradient(#111827, #0f172a 60%, #0b1020);
+      box-shadow: 0 16px 30px rgba(0,0,0,0.35);
+    }
+    .msg { margin-top: 10px; opacity: .95; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hud">
+      <div class="pill">Soldado: <span id="pLife">100</span></div>
+      <div class="pill">Jefe: <span id="bLife">160</span></div>
+      <div class="pill">Fase: <span id="phase">Duelo</span></div>
+    </div>
+    <canvas id="game" width="960" height="540"></canvas>
+    <div id="msg" class="msg">A/D mover, Espacio saltar, J golpe, K disparo, R reiniciar.</div>
+  </div>
+
+  <script>
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+    const pLifeEl = document.getElementById('pLife');
+    const bLifeEl = document.getElementById('bLife');
+    const phaseEl = document.getElementById('phase');
+    const msgEl = document.getElementById('msg');
+    const soldierRef = new Image();
+    soldierRef.src = 'soldado_contra_ref.png?v=1';
+    const soldierCanvas = document.createElement('canvas');
+    const soldierCanvasCtx = soldierCanvas.getContext('2d');
+    let soldierReady = false;
+    const gunPatch = { x: 0, y: 4, w: 22, h: 40, drop: 14 };
+
+    soldierRef.onload = () => {
+      soldierCanvas.width = soldierRef.width;
+      soldierCanvas.height = soldierRef.height;
+      soldierCanvasCtx.clearRect(0, 0, soldierCanvas.width, soldierCanvas.height);
+      soldierCanvasCtx.drawImage(soldierRef, 0, 0);
+
+      const img = soldierCanvasCtx.getImageData(0, 0, soldierCanvas.width, soldierCanvas.height);
+      const d = img.data;
+      for (let i = 0; i < d.length; i += 4) {
+        if (d[i] < 18 && d[i + 1] < 18 && d[i + 2] < 18) d[i + 3] = 0;
+      }
+      soldierCanvasCtx.putImageData(img, 0, 0);
+      soldierReady = true;
+    };
+
+    const GROUND_Y = 490;
+    const GRAVITY = 0.68;
+    const keys = Object.create(null);
+
+    let player, boss, bullets, skulls, slashes, fx, gameOver, win;
+
+    function resetGame() {
+      player = {
+        x: 120, y: 390, w: 34, h: 52,
+        vx: 0, vy: 0, speed: 3.8, jump: -13, onGround: false,
+        hp: 100, facing: 1,
+        shootCd: 0, slashCd: 0, hurtCd: 0,
+        walkTick: 0
+      };
+
+      boss = {
+        x: 760, y: 360, w: 70, h: 95,
+        hp: 160, maxHp: 160,
+        vx: -1.8, vy: 0, onGround: false,
+        castCd: 70, dashCd: 120, hurtCd: 0, state: 'hunt'
+      };
+
+      bullets = [];
+      skulls = [];
+      slashes = [];
+      fx = [];
+      gameOver = false;
+      win = false;
+      msgEl.textContent = 'A/D mover, Espacio saltar, J golpe, K disparo, R reiniciar.';
+      syncHud();
+    }
+
+    function syncHud() {
+      pLifeEl.textContent = Math.max(0, Math.round(player.hp));
+      bLifeEl.textContent = Math.max(0, Math.round(boss.hp));
+      phaseEl.textContent = boss.hp > boss.maxHp * 0.45 ? 'Duelo' : 'Furia';
+    }
+
+    function intersects(a, b) {
+      return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+    }
+
+    function spawnFx(x, y, n, color) {
+      for (let i = 0; i < n; i++) {
+        fx.push({ x, y, vx: (Math.random() * 2 - 1) * 2.2, vy: -Math.random() * 2.5, life: 24, color });
+      }
+    }
+
+    function updatePlayer() {
+      const left = keys.KeyA || keys.ArrowLeft;
+      const right = keys.KeyD || keys.ArrowRight;
+      const jump = keys.Space || keys.ArrowUp || keys.KeyW;
+      const shoot = keys.KeyK;
+      const slash = keys.KeyJ;
+
+      player.vx = 0;
+      if (left) { player.vx = -player.speed; player.facing = -1; }
+      if (right) { player.vx = player.speed; player.facing = 1; }
+
+      if (jump && player.onGround) {
+        player.vy = player.jump;
+        player.onGround = false;
+      }
+
+      player.vy += GRAVITY;
+      player.x += player.vx;
+      player.y += player.vy;
+
+      if (player.y + player.h >= GROUND_Y) {
+        player.y = GROUND_Y - player.h;
+        player.vy = 0;
+        player.onGround = true;
+      }
+
+      player.x = Math.max(0, Math.min(canvas.width - player.w, player.x));
+
+      if (player.onGround && Math.abs(player.vx) > 0.1) {
+        player.walkTick += 0.24;
+      } else {
+        player.walkTick = 0;
+      }
+
+      if (shoot && player.shootCd <= 0) {
+        bullets.push({ x: player.x + (player.facing > 0 ? player.w : -10), y: player.y + 21, w: 12, h: 4, vx: 8.5 * player.facing, life: 70, damage: 5 });
+        player.shootCd = 12;
+      }
+
+      if (slash && player.slashCd <= 0) {
+        slashes.push({
+          x: player.facing > 0 ? player.x + player.w - 2 : player.x - 34,
+          y: player.y + 10,
+          w: 36,
+          h: 26,
+          life: 8,
+          damage: 8
+        });
+        player.slashCd = 24;
+      }
+
+      if (player.shootCd > 0) player.shootCd -= 1;
+      if (player.slashCd > 0) player.slashCd -= 1;
+      if (player.hurtCd > 0) player.hurtCd -= 1;
+    }
+
+    function updateBoss() {
+      if (boss.hp <= 0) return;
+      const phase2 = boss.hp <= boss.maxHp * 0.45;
+      const pCx = player.x + player.w / 2;
+      const bCx = boss.x + boss.w / 2;
+      const dir = pCx >= bCx ? 1 : -1;
+
+      boss.vx = dir * (phase2 ? 2.9 : 2.1);
+      if (boss.state !== 'dash') boss.x += boss.vx;
+
+      boss.castCd -= 1;
+      boss.dashCd -= 1;
+
+      if (boss.castCd <= 0) {
+        const sx = boss.x + boss.w / 2;
+        const sy = boss.y + 35;
+        const px = player.x + player.w / 2;
+        const py = player.y + player.h / 2;
+        const dx = px - sx;
+        const dy = py - sy;
+        const d = Math.hypot(dx, dy) || 1;
+        const speed = phase2 ? 4.8 : 4.0;
+        skulls.push({ x: sx, y: sy, w: 12, h: 12, vx: dx / d * speed, vy: dy / d * speed, life: 160, damage: phase2 ? 10 : 8 });
+        if (phase2) skulls.push({ x: sx, y: sy, w: 12, h: 12, vx: dx / d * speed * 0.9, vy: (dy / d * speed) - 1.0, life: 140, damage: 8 });
+        boss.castCd = phase2 ? 42 : 65;
+      }
+
+      if (boss.dashCd <= 0 && Math.abs(pCx - bCx) > 90) {
+        boss.state = 'dash';
+        boss.x += dir * (phase2 ? 26 : 18);
+        boss.dashCd = phase2 ? 90 : 120;
+      } else {
+        boss.state = 'hunt';
+      }
+
+      boss.x = Math.max(0, Math.min(canvas.width - boss.w, boss.x));
+
+      if (intersects(player, boss) && player.hurtCd <= 0) {
+        player.hp -= phase2 ? 13 : 10;
+        player.hurtCd = 34;
+        player.vy = -6;
+        player.vx = -6 * dir;
+        spawnFx(player.x + player.w / 2, player.y + player.h / 2, 9, '#ef4444');
+      }
+
+      if (boss.hurtCd > 0) boss.hurtCd -= 1;
+    }
+
+    function updateProjectiles() {
+      for (const b of bullets) {
+        b.x += b.vx;
+        b.life -= 1;
+        if (boss.hp > 0 && intersects(b, boss)) {
+          boss.hp -= b.damage;
+          boss.hurtCd = 6;
+          b.life = 0;
+          spawnFx(b.x, b.y, 6, '#facc15');
+        }
+      }
+      bullets = bullets.filter(b => b.life > 0 && b.x > -20 && b.x < canvas.width + 20);
+
+      for (const s of slashes) {
+        s.life -= 1;
+        if (boss.hp > 0 && intersects(s, boss)) {
+          boss.hp -= s.damage;
+          boss.hurtCd = 6;
+          s.life = 0;
+          spawnFx(s.x + s.w / 2, s.y + s.h / 2, 8, '#22d3ee');
+        }
+      }
+      slashes = slashes.filter(s => s.life > 0);
+
+      for (const k of skulls) {
+        k.x += k.vx;
+        k.y += k.vy;
+        k.life -= 1;
+        if (intersects(k, player) && player.hurtCd <= 0) {
+          player.hp -= k.damage;
+          player.hurtCd = 30;
+          k.life = 0;
+          spawnFx(player.x + player.w / 2, player.y + player.h / 2, 7, '#a855f7');
+        }
+      }
+      skulls = skulls.filter(k => k.life > 0 && k.x > -30 && k.x < canvas.width + 30 && k.y > -30 && k.y < canvas.height + 30);
+    }
+
+    function updateFx() {
+      for (const p of fx) {
+        p.x += p.vx;
+        p.y += p.vy;
+        p.vy += 0.1;
+        p.life -= 1;
+      }
+      fx = fx.filter(p => p.life > 0);
+    }
+
+    function drawRect(x, y, w, h, c) {
+      ctx.fillStyle = c;
+      ctx.fillRect(Math.round(x), Math.round(y), w, h);
+    }
+
+    function drawBackdrop() {
+      const g = ctx.createLinearGradient(0, 0, 0, canvas.height);
+      g.addColorStop(0, '#0b1020');
+      g.addColorStop(1, '#111827');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      for (let x = 0; x < canvas.width; x += 80) {
+        drawRect(x, 0, 8, canvas.height, 'rgba(148,163,184,0.18)');
+        for (let y = 5; y < canvas.height; y += 28) {
+          drawRect(x - 2, y, 12, 3, 'rgba(100,116,139,0.28)');
+        }
+      }
+
+      for (let i = 0; i < 6; i++) {
+        const x = 30 + i * 170;
+        drawRect(x, GROUND_Y - 80, 120, 70, 'rgba(55,65,81,0.85)');
+        drawRect(x + 10, GROUND_Y - 60, 14, 35, 'rgba(148,163,184,0.35)');
+      }
+    }
+
+    function drawPlayer() {
+      const blink = player.hurtCd > 0 && Math.floor(player.hurtCd / 3) % 2 === 0;
+      if (blink) return;
+      const isShooting = player.shootCd > 8;
+      const isWalking = player.onGround && Math.abs(player.vx) > 0.1;
+      if (!soldierReady) {
+        drawRect(player.x, player.y, player.w, player.h, '#38bdf8');
+        return;
+      }
+
+      const drawH = player.h + 6;
+      const scale = drawH / soldierCanvas.height;
+      const drawW = Math.round(soldierCanvas.width * scale);
+      const px = Math.round(player.x + (player.w - drawW) / 2);
+      const py = Math.round(player.y + player.h - drawH + 2);
+
+      ctx.save();
+      ctx.imageSmoothingEnabled = false;
+      if (player.facing > 0) {
+        ctx.translate(px + drawW, 0);
+        ctx.scale(-1, 1);
+        ctx.drawImage(soldierCanvas, 0, 0, soldierCanvas.width, soldierCanvas.height, 0, py, drawW, drawH);
+      } else {
+        ctx.drawImage(soldierCanvas, 0, 0, soldierCanvas.width, soldierCanvas.height, px, py, drawW, drawH);
+      }
+
+      if (isShooting) {
+        const ox = player.facing > 0 ? 0 : px;
+        const patchX = Math.round(ox + gunPatch.x * scale);
+        const patchY = Math.round(py + gunPatch.y * scale);
+        const patchW = Math.round(gunPatch.w * scale);
+        const patchH = Math.round(gunPatch.h * scale);
+        const movedY = Math.round(patchY + gunPatch.drop * scale);
+
+        ctx.clearRect(patchX, patchY, patchW + 2, patchH + 2);
+        ctx.drawImage(
+          soldierCanvas,
+          gunPatch.x, gunPatch.y, gunPatch.w, gunPatch.h,
+          patchX, movedY, patchW, patchH
+        );
+      }
+
+      ctx.restore();
+
+      if (isWalking && !isShooting) {
+        const step = Math.sin(player.walkTick);
+        const footY = Math.round(player.y + player.h - 4);
+        const leftX = Math.round(player.x + 8 - step * 2.4);
+        const rightX = Math.round(player.x + 20 + step * 2.4);
+        const leftH = step > 0 ? 2 : 3;
+        const rightH = step < 0 ? 2 : 3;
+
+        drawRect(leftX, footY, 7, leftH, '#0f172a');
+        drawRect(rightX, footY, 7, rightH, '#0f172a');
+      }
+    }
+
+    function drawPixelSprite(px, py, cell, rows, palette) {
+      for (let y = 0; y < rows.length; y++) {
+        const row = rows[y];
+        for (let x = 0; x < row.length; x++) {
+          const key = row[x];
+          if (key === '.') continue;
+          ctx.fillStyle = palette[key] || '#fff';
+          ctx.fillRect(Math.round(px + x * cell), Math.round(py + y * cell), cell, cell);
+        }
+      }
+    }
+
+    function drawBoss() {
+      if (boss.hp <= 0) return;
+      const blink = boss.hurtCd > 0 && Math.floor(boss.hurtCd / 2) % 2 === 0;
+      const armor = blink ? '#fca5a5' : '#8b5cf6';
+      const sprite = [
+        '.....ccccccc.....',
+        '....ccccccccc....',
+        '....ccpppppcc....',
+        '...ccpppppppcc...',
+        '..ccppWW.WWppcc..',
+        '..ccpppWWWpppcc..',
+        '..ccppbbbbbppcc..',
+        '..ccpppppppppcc..',
+        '..ccccccccccccc..',
+        '..ccaaccccccaacc.',
+        '..caaacccccaaacc.',
+        '..cccaacccaacccc.',
+        '...ccaacccaacc...',
+        '....ccccccccc....',
+        '....cc.....cc....',
+        '...cc.......cc...',
+        '..cc.........cc..',
+        '..cc.........cc..',
+        '..cc.........cc..',
+        '..bb.........bb..',
+        '..bb.........bb..',
+        '...b.........b...',
+        '....b.......b....'
+      ];
+      const pal = {
+        c: armor,
+        p: '#f8fafc',
+        W: '#0f172a',
+        b: '#1f2937',
+        a: '#a78bfa'
+      };
+      drawPixelSprite(boss.x + 1, boss.y + 1, 4, sprite, pal);
+    }
+
+    function drawScene() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      drawBackdrop();
+      drawRect(0, GROUND_Y, canvas.width, 50, '#374151');
+      drawRect(0, GROUND_Y + 8, canvas.width, 8, '#6b7280');
+
+      drawBoss();
+      drawPlayer();
+
+      for (const b of bullets) drawRect(b.x, b.y, b.w, b.h, '#facc15');
+      for (const s of skulls) {
+        const skullSprite = [
+          '.wwww.',
+          'wWWWWw',
+          'wW..Ww',
+          'wWWWWw',
+          '.wbbw.',
+          '..ww..'
+        ];
+        drawPixelSprite(s.x, s.y, 2, skullSprite, {
+          w: '#f8fafc',
+          W: '#e2e8f0',
+          b: '#111827'
+        });
+      }
+      for (const s of slashes) drawRect(s.x, s.y, s.w, s.h, 'rgba(34,211,238,0.4)');
+      for (const p of fx) {
+        ctx.globalAlpha = Math.max(0, p.life / 24);
+        drawRect(p.x, p.y, 3, 3, p.color);
+        ctx.globalAlpha = 1;
+      }
+
+      if (win || gameOver) {
+        ctx.fillStyle = 'rgba(0,0,0,0.58)';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        drawRect(215, 190, 530, 150, '#111827');
+        drawRect(225, 200, 510, 130, '#1f2937');
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = 'bold 38px Trebuchet MS';
+        ctx.textAlign = 'center';
+        ctx.fillText(win ? 'GANASTE' : 'DERROTA', canvas.width / 2, 258);
+        ctx.font = 'bold 20px Trebuchet MS';
+        ctx.fillStyle = win ? '#86efac' : '#fca5a5';
+        ctx.fillText(win ? 'El soldado vencio al Senor Calavera' : 'El Senor Calavera te derroto', canvas.width / 2, 292);
+      }
+    }
+
+    function loop() {
+      if (!gameOver && !win) {
+        updatePlayer();
+        updateBoss();
+        updateProjectiles();
+        updateFx();
+
+        if (player.hp <= 0) {
+          gameOver = true;
+          msgEl.textContent = 'Perdiste. Presiona R para reintentar.';
+        }
+        if (boss.hp <= 0) {
+          win = true;
+          msgEl.textContent = 'Ganaste. Presiona R para jugar otra vez.';
+          spawnFx(boss.x + boss.w / 2, boss.y + boss.h / 2, 34, '#a855f7');
+        }
+      }
+
+      drawScene();
+      syncHud();
+      requestAnimationFrame(loop);
+    }
+
+    function setKey(code, down) {
+      keys[code] = down;
+      if (down && code === 'KeyR') resetGame();
+    }
+
+    window.addEventListener('keydown', e => {
+      if (['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code)) e.preventDefault();
+      setKey(e.code, true);
+    });
+    window.addEventListener('keyup', e => setKey(e.code, false));
+
+    resetGame();
+    loop();
+  </script>
+</body>
+</html>
